@@ -2,23 +2,316 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OllinK Inicio</title>
-  <link rel="stylesheet" href="./assets/texto.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Ollink — Mapa vivo</title>
+  <meta name="description" content="Ollink: memoria colectiva anclada al territorio mediante realidad aumentada.">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+  <link rel="stylesheet" href="./assets/mapa.css">
 </head>
-
 <body>
-  <div class="home">
-    <img src="./assets/ollink-logo.png" class="home-logo" alt="OllinK">
 
-    <h1>OllinK</h1>
+  <div id="map"></div>
 
-    <a class="home-btn" href="./index.html?mode=preset&node=1">
-      Ver nudo predeterminado
-      <span>Este botón abre el nudo predeterminado de la nube de puntos.</span>
-    </a>
+  <header class="topbar">
+    <img src="./assets/ollink-logo.png" alt="" class="topbar-logo">
+    <span class="topbar-title">Ollink</span>
+    <button id="panelToggleBtn" class="icon-btn" aria-label="Ver memorias en vivo" title="Memorias en vivo">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M4 6h16M4 12h16M4 18h10" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </header>
 
-    <a class="home-btn" href="./index.html?mode=create">Agregar nuevo nudo AR</a>
-  </div>
+  <button id="locateBtn" class="locate-btn" aria-label="Centrar en mi ubicación" title="Mi ubicación">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke-linecap="round"/>
+    </svg>
+  </button>
+
+  <a href="./index.html?mode=create" class="fab" aria-label="Dejar un nudo aquí" title="Dejar un nudo aquí">＋</a>
+
+  <aside id="feedPanel" class="feed-panel">
+    <div class="feed-header">
+      <div>
+        <h2>Memorias en vivo</h2>
+        <p class="feed-sub">Lo que la comunidad deja en el territorio, en tiempo real.</p>
+      </div>
+      <button id="closeFeedBtn" class="icon-btn" aria-label="Cerrar panel">✕</button>
+    </div>
+    <div id="feedList" class="feed-list"></div>
+  </aside>
+
+  <script>
+    // ---------------------------------------------------------------
+    // Conexión a Supabase (misma clave pública que ya usa texto.html)
+    // ---------------------------------------------------------------
+    const SUPABASE_URL = 'https://skeasmvvsuawewsiacdi.supabase.co'
+    const SUPABASE_KEY = 'sb_publishable_6MFibAKXqYUh-SlUCXV7eQ_BBLQVUbr'
+    const ollinkDB = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY)
+
+    // Ubicación del Carnaval de San Lorenzo Huitzizilapan, como respaldo
+    // si el usuario no da permiso de geolocalización.
+    const PRESET_LAT = 19.39752
+    const PRESET_LNG = -99.4667
+
+    // ---------------------------------------------------------------
+    // Mapa oscuro (MapLibre GL + estilo "Dark Matter" de CARTO, gratuito)
+    // ---------------------------------------------------------------
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      center: [PRESET_LNG, PRESET_LAT],
+      zoom: 15,
+      pitch: 25,
+      attributionControl: false,
+    })
+
+    map.addControl(new maplibregl.AttributionControl({compact: true}), 'bottom-left')
+    map.addControl(new maplibregl.NavigationControl({showCompass: false}), 'bottom-right')
+
+    let userMarker = null
+
+    function showUserLocation(lat, lng) {
+      if (!userMarker) {
+        const el = document.createElement('div')
+        el.className = 'user-dot'
+        userMarker = new maplibregl.Marker({element: el}).setLngLat([lng, lat]).addTo(map)
+      } else {
+        userMarker.setLngLat([lng, lat])
+      }
+    }
+
+    function goToMyLocation(thenFly) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const {latitude, longitude} = pos.coords
+          showUserLocation(latitude, longitude)
+          if (thenFly) map.flyTo({center: [longitude, latitude], zoom: 16})
+        },
+        (err) => console.warn('Geolocalización no disponible:', err.message),
+        {enableHighAccuracy: true, timeout: 8000}
+      )
+    }
+
+    goToMyLocation(true)
+    document.getElementById('locateBtn').addEventListener('click', () => goToMyLocation(true))
+
+    // ---------------------------------------------------------------
+    // "Puntos que crecen": cada comentario es un punto fijo alrededor
+    // de su nudo. El desplazamiento se calcula a partir del id del
+    // comentario, así que siempre cae en el mismo lugar al recargar.
+    // ---------------------------------------------------------------
+    function jitter(id, lat, lng) {
+      const seed = String(id).split('').reduce((a, c) => a + c.charCodeAt(0), 0)
+      const angle = ((seed * 137.5) % 360) * Math.PI / 180
+      const radius = 0.00006 + (seed % 7) * 0.000012 // ~5 a 12 metros
+      return [lng + Math.cos(angle) * radius, lat + Math.sin(angle) * radius]
+    }
+
+    let nodesById = {}
+    let layersReady = false
+
+    function addNudosLayers() {
+      if (layersReady) return
+      layersReady = true
+
+      map.addSource('nudos', {type: 'geojson', data: {type: 'FeatureCollection', features: []}})
+
+      map.addLayer({
+        id: 'nudos-glow',
+        type: 'circle',
+        source: 'nudos',
+        filter: ['==', ['get', 'kind'], 'core'],
+        paint: {
+          'circle-radius': 22,
+          'circle-color': '#7ddcff',
+          'circle-opacity': 0.12,
+          'circle-blur': 1,
+        },
+      })
+
+      map.addLayer({
+        id: 'nudos-core',
+        type: 'circle',
+        source: 'nudos',
+        filter: ['==', ['get', 'kind'], 'core'],
+        paint: {
+          'circle-radius': 7,
+          'circle-color': '#7ddcff',
+          'circle-stroke-width': 2,
+          'circle-stroke-color': '#0b0b14',
+        },
+      })
+
+      map.addLayer({
+        id: 'nudos-memorias',
+        type: 'circle',
+        source: 'nudos',
+        filter: ['==', ['get', 'kind'], 'memoria'],
+        paint: {
+          'circle-radius': 2.4,
+          'circle-color': '#b48cff',
+          'circle-opacity': 0.85,
+        },
+      })
+
+      map.on('click', 'nudos-core', (e) => {
+        const id = e.features[0].properties.ar_node_id
+        const n = nodesById[id]
+        if (!n) return
+        window.location.href = `./texto.html?node=${id}&lat=${n.lat}&lng=${n.lng}`
+      })
+      map.on('mouseenter', 'nudos-core', () => { map.getCanvas().style.cursor = 'pointer' })
+      map.on('mouseleave', 'nudos-core', () => { map.getCanvas().style.cursor = '' })
+    }
+
+    function renderMapaVivo(nodes, comments) {
+      nodesById = {}
+      nodes.forEach((n) => { nodesById[n.ar_node_id] = n })
+
+      const coreFeatures = nodes.map((n) => ({
+        type: 'Feature',
+        geometry: {type: 'Point', coordinates: [n.lng, n.lat]},
+        properties: {ar_node_id: n.ar_node_id, kind: 'core'},
+      }))
+
+      const pointFeatures = comments
+        .filter((c) => nodesById[c.ar_node_id])
+        .map((c) => {
+          const n = nodesById[c.ar_node_id]
+          const [lng, lat] = jitter(c.id, n.lat, n.lng)
+          return {
+            type: 'Feature',
+            geometry: {type: 'Point', coordinates: [lng, lat]},
+            properties: {ar_node_id: c.ar_node_id, kind: 'memoria'},
+          }
+        })
+
+      const geojson = {type: 'FeatureCollection', features: [...coreFeatures, ...pointFeatures]}
+
+      const apply = () => {
+        addNudosLayers()
+        map.getSource('nudos').setData(geojson)
+      }
+
+      if (map.loaded()) apply()
+      else map.on('load', apply)
+    }
+
+    // ---------------------------------------------------------------
+    // Panel de memorias en vivo
+    // ---------------------------------------------------------------
+    const feedList = document.getElementById('feedList')
+    let lastFeedTopId = null
+
+    function timeAgo(dateStr) {
+      const diff = (Date.now() - new Date(dateStr).getTime()) / 1000
+      if (diff < 60) return 'hace un momento'
+      if (diff < 3600) return `hace ${Math.floor(diff / 60)} min`
+      if (diff < 86400) return `hace ${Math.floor(diff / 3600)} h`
+      return `hace ${Math.floor(diff / 86400)} d`
+    }
+
+    function renderFeedItem(comment, animate) {
+      const item = document.createElement('div')
+      item.className = 'feed-item' + (animate ? ' feed-item-new' : '')
+
+      const msg = document.createElement('p')
+      msg.className = 'feed-msg'
+      msg.textContent = comment.message // textContent, nunca innerHTML con datos del usuario
+
+      const meta = document.createElement('p')
+      meta.className = 'feed-meta'
+      meta.textContent = `Nudo ${comment.ar_node_id} · ${timeAgo(comment.created_at)}`
+
+      item.appendChild(msg)
+      item.appendChild(meta)
+      return item
+    }
+
+    function renderFeed(comments) {
+      const sorted = comments
+        .slice()
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+        .slice(0, 40)
+
+      feedList.innerHTML = ''
+
+      sorted.forEach((c, i) => {
+        const isNew = i === 0 && c.id !== lastFeedTopId
+        const item = renderFeedItem(c, isNew)
+        feedList.appendChild(item)
+        if (isNew) requestAnimationFrame(() => item.classList.add('feed-item-in'))
+      })
+
+      if (sorted[0]) lastFeedTopId = sorted[0].id
+      feedList.scrollTop = 0
+    }
+
+    // ---------------------------------------------------------------
+    // Carga inicial: solo nudos y comentarios públicos
+    // ---------------------------------------------------------------
+    async function loadMapaVivo() {
+      const {data: nodes, error: nodesError} = await ollinkDB
+        .from('nodes')
+        .select('*')
+        .eq('visibility', 'public')
+
+      if (nodesError) {
+        console.error('Error al cargar nudos:', nodesError)
+        return
+      }
+
+      const {data: comments, error: commentsError} = await ollinkDB
+        .from('comments')
+        .select('*')
+
+      if (commentsError) {
+        console.error('Error al cargar memorias:', commentsError)
+        return
+      }
+
+      renderMapaVivo(nodes, comments)
+      renderFeed(comments)
+    }
+
+    loadMapaVivo()
+
+    // ---------------------------------------------------------------
+    // Tiempo real: cuando alguien deja una memoria nueva, se refleja
+    // sola, sin recargar la página.
+    //
+    // Nota de alcance: por ahora cada evento recarga nudos + memorias
+    // completos. Es simple y correcto, pero cuando haya muchos nudos
+    // conviene optimizarlo para solo agregar el punto nuevo en vez de
+    // volver a pedirlo todo.
+    // ---------------------------------------------------------------
+    ollinkDB
+      .channel('comentarios-publicos')
+      .on('postgres_changes', {event: 'INSERT', schema: 'public', table: 'comments'}, () => {
+        loadMapaVivo()
+      })
+      .subscribe()
+
+    // ---------------------------------------------------------------
+    // Panel: abrir / cerrar
+    // ---------------------------------------------------------------
+    const feedPanel = document.getElementById('feedPanel')
+    document.getElementById('panelToggleBtn').addEventListener('click', () => {
+      feedPanel.classList.toggle('feed-panel-open')
+    })
+    document.getElementById('closeFeedBtn').addEventListener('click', () => {
+      feedPanel.classList.remove('feed-panel-open')
+    })
+  </script>
 </body>
 </html>
